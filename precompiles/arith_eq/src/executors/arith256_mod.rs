@@ -92,3 +92,96 @@ impl Arith256Mod {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ArithEqLtTableSM;
+
+    fn assert_chunks_are_16_bit(name: &str, chunks: &[i64; 16]) {
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert!(
+                (0..=0xFFFF).contains(chunk),
+                "{name}[{i}]={chunk} is outside the 16-bit chunk range"
+            );
+        }
+    }
+
+    fn assert_current_ranges_accept(data: &ArithEqData) {
+        assert_chunks_are_16_bit("x1", &data.x1);
+        assert_chunks_are_16_bit("y1", &data.y1);
+        assert_chunks_are_16_bit("x2", &data.x2);
+        assert_chunks_are_16_bit("y2", &data.y2);
+        assert_chunks_are_16_bit("x3", &data.x3);
+        assert_chunks_are_16_bit("y3", &data.y3);
+        assert_chunks_are_16_bit("q0", &data.q0);
+        assert_chunks_are_16_bit("q1", &data.q1);
+        assert_chunks_are_16_bit("q2", &data.q2);
+        assert_chunks_are_16_bit("s", &data.s);
+
+        for (i, carry) in data.cout.iter().enumerate() {
+            assert_eq!(carry[0], 0, "unexpected carry at cout[{i}][0]");
+        }
+    }
+
+    fn assert_arith256_mod_equation_accepts(data: &mut ArithEqData) {
+        for icol in 0..COLS {
+            let index = icol as usize;
+            data.eq[index][0] = crate::equations::Arith256Mod::calculate(
+                icol, &data.x1, &data.y1, &data.x2, &data.y2, &data.x3, &data.q0, &data.q1,
+            );
+
+            let cin = if index > 0 { data.cout[index - 1][0] } else { 0 };
+            let value = data.eq[index][0] + cin;
+            if icol == COLS - 1 {
+                assert_eq!(value, 0, "final arith256_mod equation residue must be zero");
+            } else {
+                assert_eq!(
+                    value % 0x10000,
+                    0,
+                    "arith256_mod equation residue chunk {index} is not divisible by 2^16"
+                );
+                data.cout[index][0] = value / 0x10000;
+            }
+        }
+    }
+
+    fn current_lt_lookup_accepts_x3_comparison(data: &ArithEqData) -> bool {
+        let mut prev_x3_lt = false;
+        for i in 0..16 {
+            let x3_lt = data.x3[i] < data.y2[i] || (data.x3[i] == data.y2[i] && prev_x3_lt);
+            let delta = data.x3[i] - data.y2[i];
+
+            let row = ArithEqLtTableSM::calculate_table_row(prev_x3_lt, x3_lt, delta);
+            assert!(row <= 0x3FFFF, "LT lookup row {row} is outside the table");
+
+            prev_x3_lt = x3_lt;
+        }
+        prev_x3_lt
+    }
+
+    #[test]
+    fn arith256_mod_accepts_non_canonical_remainder_equal_to_modulus() {
+        let mut data = ArithEqData::default();
+
+        // 3 * 5 + 0 = 15. The canonical result modulo 5 is 0 with q0 = 3.
+        data.x1[0] = 3;
+        data.y1[0] = 5;
+        data.y2[0] = 5;
+
+        // Malicious alias: claim result x3 = 5 and lower quotient q0 = 2.
+        // This still satisfies 3*5 - 5 - 2*5 = 0, but x3 is not in [0, y2 - 1].
+        data.x3[0] = 5;
+        data.q0[0] = 2;
+
+        assert_current_ranges_accept(&data);
+        assert_arith256_mod_equation_accepts(&mut data);
+
+        let terminal_x3_lt = current_lt_lookup_accepts_x3_comparison(&data);
+        // The AIR currently performs the lookup above, but does not force this terminal flag to 1.
+        assert!(
+            !terminal_x3_lt,
+            "the witness should be non-canonical because x3 equals the modulus"
+        );
+    }
+}
